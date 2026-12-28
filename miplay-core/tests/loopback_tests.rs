@@ -44,6 +44,87 @@ fn run_virtual_receiver_handshake(port: u16, m3_body: &str) -> (TcpStream, Vec<u
     run_virtual_receiver_handshake_with_version(port, "2.0", m3_body)
 }
 
+fn run_virtual_receiver_handshake_multiport(
+    port: u16,
+    m3_body: &str,
+) -> (TcpStream, Vec<u8>, String, TcpStream, TcpStream) {
+    let mut control = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = Vec::new();
+
+    let src_opt = read_next_rtsp(&mut control, &mut buf);
+    assert_eq!(src_opt.start_line, "OPTIONS * RTSP/1.0");
+    control
+        .write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n")
+        .unwrap();
+    control
+        .write_all(
+            b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nlib_version: 2.0\r\n\r\n",
+        )
+        .unwrap();
+
+    let _rx_opt_ok = read_next_rtsp(&mut control, &mut buf);
+    let m3_req = read_next_rtsp(&mut control, &mut buf);
+    assert!(m3_req.start_line.starts_with("GET_PARAMETER "));
+    let m3_resp = format!(
+        "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+        m3_body.len(),
+        m3_body
+    );
+    control.write_all(m3_resp.as_bytes()).unwrap();
+
+    let image = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+    let multi = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+    multi
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let image_port = image.local_addr().unwrap().port();
+    let multi_port = multi.local_addr().unwrap().port();
+
+    let m4_req = read_next_rtsp(&mut control, &mut buf);
+    let selected_body = String::from_utf8(m4_req.body.clone()).unwrap();
+    control
+        .write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n")
+        .unwrap();
+
+    let trig = read_next_rtsp(&mut control, &mut buf);
+    assert!(String::from_utf8_lossy(&trig.body).contains("wfd_trigger_method: SETUP"));
+    control
+        .write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
+        .unwrap();
+
+    let setup = format!(
+        "SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\nMultiPort: image_port={image_port};multi_port={multi_port}\r\n\r\n"
+    );
+    control.write_all(setup.as_bytes()).unwrap();
+    let setup_ok = read_next_rtsp(&mut control, &mut buf);
+    assert_eq!(setup_ok.start_line, "RTSP/1.0 200 OK");
+    let session = setup_ok
+        .get_header("Session")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let play = format!(
+        "PLAY rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"
+    );
+    control.write_all(play.as_bytes()).unwrap();
+    let play_ok = read_next_rtsp(&mut control, &mut buf);
+    assert_eq!(play_ok.start_line, "RTSP/1.0 200 OK");
+
+    let time_offset = read_next_rtsp(&mut control, &mut buf);
+    assert!(time_offset.start_line.starts_with("TIME_OFFSET "));
+    control
+        .write_all(b"RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n")
+        .unwrap();
+
+    (control, buf, selected_body, image, multi)
+}
+
 fn run_virtual_receiver_handshake_with_version(
     port: u16,
     lib_version: &str,
@@ -148,6 +229,54 @@ fn loopback_legacy_lx06_aac_streams_valid_rtp_mpeg_ts() {
     assert_eq!(st.negotiated_encode_type, AudioEncodeType::Aac as u32);
     assert_eq!(st.access_units, 1);
     assert!(st.wire_bytes > 0);
+    engine.stop();
+}
+
+#[test]
+fn loopback_multiport_routes_rtp_over_the_audio_socket() {
+    use miplay_core::mpeg_ts::AAC_SILENCE_48K_STEREO;
+
+    let mut engine = MiPlayStreamEngine::new(
+        Ipv4Addr::LOCALHOST,
+        true,
+        AudioCodecPreference::AutoPreferLowLatency,
+        0,
+    );
+    engine.start(0).unwrap();
+    let port = engine.control_port();
+
+    let rx = thread::spawn(move || {
+        let m3 = "wfd_audio_codecs_v2: 3 3 0\r\nwfd_video_formats: none\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\nwfd_content_SP_protection: 4 1 256 3 1 1 0 0\r\n";
+        let (mut control, mut control_buf, _selected, _image, mut multi) =
+            run_virtual_receiver_handshake_multiport(port, m3);
+
+        let mut multi_buf = Vec::new();
+        let rtp = read_exact_interleaved_rtp(&mut multi, &mut multi_buf);
+        assert_eq!(rtp[1] & 0x7F, 33); // MP2T
+        assert_ne!(rtp[1] & 0x80, 0); // final-fragment marker bit
+
+        control
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut control_tail = [0_u8; 256];
+        match control.read(&mut control_tail) {
+            Ok(_) => assert_ne!(
+                control_tail[0], 0x24,
+                "RTP must not stay multiplexed on the RTSP control socket"
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("control read failed: {error}"),
+        }
+        let _ = &mut control_buf;
+    });
+
+    wait_until_streaming(&engine);
+    engine.push_adts(&AAC_SILENCE_48K_STEREO, 0).unwrap();
+    rx.join().unwrap();
     engine.stop();
 }
 

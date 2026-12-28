@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio_formats::{AudioCodecPreference, AudioEncodeType};
 use crate::clock_sync::{ClockSync, TimerResponseLayout, TimerSample, WfdMediaClock, WfdTimerPacket};
@@ -68,6 +68,9 @@ struct SharedState {
     history_count: AtomicU64,
     timer_layout: AtomicU32,
     stream: Mutex<Option<TcpStream>>,
+    extra_streams: Mutex<Vec<(u16, TcpStream)>>,
+    data_stream: Mutex<Option<TcpStream>>,
+    image_stream: Mutex<Option<TcpStream>>,
     rtsp_session: Mutex<Option<WfdSourceRtspSession>>,
     muxer: Mutex<MpegTsAudioMuxer>,
     packetizer: Mutex<RtpTcpPacketizer>,
@@ -132,6 +135,9 @@ impl MiPlayStreamEngine {
                 history_count: AtomicU64::new(0),
                 timer_layout: AtomicU32::new(TimerResponseLayout::Tablet as u32),
                 stream: Mutex::new(None),
+                extra_streams: Mutex::new(Vec::new()),
+                data_stream: Mutex::new(None),
+                image_stream: Mutex::new(None),
                 rtsp_session: Mutex::new(None),
                 muxer: Mutex::new(MpegTsAudioMuxer::new()),
                 packetizer: Mutex::new(RtpTcpPacketizer::new(1, DEFAULT_SSRC)),
@@ -255,6 +261,8 @@ impl MiPlayStreamEngine {
                     *slot = Some(accepted);
                 }
             }
+            let accept_shared = Arc::clone(&shared_ctrl);
+            thread::spawn(move || accept_extra_streams(listener, accept_shared));
 
             shared_ctrl.state.store(EngineState::Handshaking as u8, Ordering::Release);
             let start_outbound = {
@@ -301,6 +309,11 @@ impl MiPlayStreamEngine {
                         rx_buf.extend_from_slice(&tmp[..n]);
                         while let Some((msg, consumed)) = RtspMessage::try_decode(&rx_buf) {
                             rx_buf.drain(..consumed);
+                            let multiport = if msg.start_line.starts_with("SETUP ") {
+                                msg.get_header("MultiPort").map(str::to_owned)
+                            } else {
+                                None
+                            };
                             let (outbound, accepted, phase, ready, negotiated, neg_summary, neg_enc, video_latency, rec_buf_ms, note) = {
                                 let Ok(mut slot) = shared_ctrl.rtsp_session.lock() else {
                                     break;
@@ -363,6 +376,9 @@ impl MiPlayStreamEngine {
                                 }
                                 shared_ctrl.state.store(EngineState::Error as u8, Ordering::Release);
                                 return;
+                            }
+                            if let Some(header) = multiport.as_deref() {
+                                attach_multiport(&shared_ctrl, header);
                             }
                             if ready {
                                 if let Some(enc) = neg_enc {
@@ -663,17 +679,23 @@ impl MiPlayStreamEngine {
         } else {
             None
         };
+        let mut wrote_on_data_stream = false;
         {
+            let mut slot = self.shared.data_stream.lock().map_err(|_| "data stream poisoned")?;
+            if let Some(stream) = slot.as_mut() {
+                wrote_on_data_stream = true;
+                if let Err(e) = write_rtp_frames(stream, &frames, batched.as_deref()) {
+                    set_last_error(&self.shared, &format!("RTP multi/TCP write failed: {}", e));
+                    self.shared.state.store(EngineState::Error as u8, Ordering::Release);
+                    return Err("write failed");
+                }
+                let _ = stream.flush();
+            }
+        }
+        if !wrote_on_data_stream {
             let mut slot = self.shared.stream.lock().map_err(|_| "stream poisoned")?;
             let stream = slot.as_mut().ok_or("no active stream")?;
-            let write_res = if let Some(ref buf) = batched {
-                stream.write_all(buf)
-            } else if let Some(single) = frames.first() {
-                stream.write_all(single)
-            } else {
-                Ok(())
-            };
-            if let Err(e) = write_res {
+            if let Err(e) = write_rtp_frames(stream, &frames, batched.as_deref()) {
                 set_last_error(&self.shared, &format!("RTP/TCP write failed: {}", e));
                 self.shared.state.store(EngineState::Error as u8, Ordering::Release);
                 return Err("write failed");
@@ -1046,6 +1068,19 @@ impl MiPlayStreamEngine {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
         }
+        if let Ok(mut slot) = self.shared.data_stream.lock() {
+            if let Some(s) = slot.take() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Ok(mut slot) = self.shared.image_stream.lock() {
+            if let Some(s) = slot.take() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Ok(mut slot) = self.shared.extra_streams.lock() {
+            slot.clear();
+        }
         if let Some(h) = self.control_thread.take() {
             let _ = h.join();
         }
@@ -1086,9 +1121,118 @@ fn write_all_locked(shared: &SharedState, bytes: &[u8]) -> bool {
     false
 }
 
+fn accept_extra_streams(listener: TcpListener, shared: Arc<SharedState>) {
+    while !shared.stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                if let Ok(mut slot) = shared.extra_streams.lock() {
+                    slot.push((peer.port(), stream));
+                }
+            }
+            Err(ref error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn attach_multiport(shared: &SharedState, header: &str) {
+    let Some((image_port, multi_port)) = parse_multiport(header) else {
+        return;
+    };
+    let mut image = None;
+    let mut multi = None;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if let Ok(mut slot) = shared.extra_streams.lock() {
+            if image.is_none() {
+                if let Some(index) = slot.iter().position(|(port, _)| *port == image_port) {
+                    image = Some(slot.remove(index).1);
+                }
+            }
+            if multi.is_none() {
+                if let Some(index) = slot.iter().position(|(port, _)| *port == multi_port) {
+                    multi = Some(slot.remove(index).1);
+                }
+            }
+        }
+        if image.is_some() && multi.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if let (Some(image), Some(multi)) = (image, multi) {
+        if let Ok(mut slot) = shared.image_stream.lock() {
+            *slot = Some(image);
+        }
+        if let Ok(mut slot) = shared.data_stream.lock() {
+            *slot = Some(multi);
+        }
+    }
+}
+
+fn parse_multiport(value: &str) -> Option<(u16, u16)> {
+    let mut image_port = None;
+    let mut multi_port = None;
+    for entry in value.split(|character| character == ',' || character == ';') {
+        let Some((key, raw)) = entry.split_once('=') else {
+            continue;
+        };
+        let Ok(port) = raw.trim().trim_matches('"').parse::<u16>() else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "image_port" => image_port = Some(port),
+            "multi_port" => multi_port = Some(port),
+            _ => {}
+        }
+    }
+    Some((image_port?, multi_port?))
+}
+
+fn write_rtp_frames(
+    stream: &mut TcpStream,
+    frames: &[Vec<u8>],
+    batched: Option<&[u8]>,
+) -> std::io::Result<()> {
+    if let Some(buf) = batched {
+        stream.write_all(buf)
+    } else if let Some(single) = frames.first() {
+        stream.write_all(single)
+    } else {
+        Ok(())
+    }
+}
+
 fn monotonic_us() -> u64 {
     use std::sync::OnceLock;
     use std::time::Instant;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_multiport;
+
+    #[test]
+    fn parses_multiport_ports_in_any_order() {
+        assert_eq!(
+            parse_multiport("image_port=1001;multi_port=1002"),
+            Some((1001, 1002))
+        );
+        assert_eq!(
+            parse_multiport("multi_port=2002; image_port=2001"),
+            Some((2001, 2002))
+        );
+        assert_eq!(parse_multiport("image_port=3001"), None);
+        assert_eq!(parse_multiport(""), None);
+    }
 }
